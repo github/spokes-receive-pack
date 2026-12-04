@@ -558,3 +558,90 @@ func TestPerformCheckConnectivityWithStoppers(t *testing.T) {
 		}), name)
 	}
 }
+
+func TestConnectivityCheckArgs(t *testing.T) {
+	n := newStopperNetwork(t)
+	runGit(t, "", "--git-dir="+n.fork, "symbolic-ref", "HEAD", "refs/heads/unborn")
+	r := &spokesReceivePack{repoPath: n.fork, quarantineFolder: t.TempDir()}
+
+	t.Run("flag off", func(t *testing.T) {
+		t.Setenv(sockstat.Prefix+"spokes_receive_pack_narrow_connectivity_stopper", "")
+		assert.Equal(t,
+			[]string{"rev-list", "--objects", "--no-object-names", "--stdin", "--not",
+				"--exclude-hidden=receive", "--all", "--alternate-refs"},
+			r.connectivityCheckArgs(context.Background()))
+	})
+
+	t.Run("flag on uses incremental connectivity check", func(t *testing.T) {
+		t.Setenv(sockstat.Prefix+"spokes_receive_pack_narrow_connectivity_stopper", "bool:true")
+		assert.Equal(t,
+			[]string{"rev-list", "--objects", "--no-object-names", "--stdin",
+				"--connectivity-check=auto", "--not",
+				"--exclude=*/*", "--branches"},
+			r.connectivityCheckArgs(context.Background()))
+	})
+}
+
+func TestPerformCheckConnectivityIncrementalTrees(t *testing.T) {
+	dir := t.TempDir()
+	run := func(env []string, stdin string, args ...string) string {
+		t.Helper()
+		return runGitInput(t, "", env, stdin, append([]string{"--git-dir=" + dir}, args...)...)
+	}
+	run(nil, "", "init", "--bare")
+
+	// Build a boundary commit with an unchanged nonempty subtree and a
+	// changed subtree so incremental checking skips the unchanged subtree
+	// while still verifying the changed one.
+	missing := "1234567890123456789012345678901234567890"
+	keepBlob := run(nil, "keep\n", "hash-object", "-t", "blob", "-w", "--stdin")
+	unchangedTree := run(nil, fmt.Sprintf("100644 blob %s\tkeep\n", keepBlob), "mktree")
+	oldBlob := run(nil, "old\n", "hash-object", "-t", "blob", "-w", "--stdin")
+	changedOld := run(nil, fmt.Sprintf("100644 blob %s\tfile\n", oldBlob), "mktree")
+	baseTree := run(nil, fmt.Sprintf("040000 tree %s\tchanged\n040000 tree %s\tunchanged\n",
+		changedOld, unchangedTree), "mktree")
+	base := run(nil, "", "commit-tree", "-m", "base", baseTree)
+	run(nil, "", "update-ref", "refs/heads/main", base)
+	run(nil, "", "symbolic-ref", "HEAD", "refs/heads/main")
+
+	quarantine := t.TempDir()
+	pushEnv := []string{
+		"GIT_OBJECT_DIRECTORY=" + quarantine,
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES=" + filepath.Join(dir, "objects"),
+	}
+	newBlob := run(pushEnv, "new\n", "hash-object", "-t", "blob", "-w", "--stdin")
+	changedNew := run(pushEnv, fmt.Sprintf("100644 blob %s\tfile\n", newBlob), "mktree")
+	goodTree := run(pushEnv, fmt.Sprintf("040000 tree %s\tchanged\n040000 tree %s\tunchanged\n",
+		changedNew, unchangedTree), "mktree")
+	goodCommit := run(pushEnv, "", "commit-tree", "-p", base, "-m", "good", goodTree)
+
+	badBlobSubtree := run(pushEnv, fmt.Sprintf("100644 blob %s\tfile\n", missing), "mktree", "--missing")
+	badBlobTree := run(pushEnv, fmt.Sprintf("040000 tree %s\tchanged\n040000 tree %s\tunchanged\n",
+		badBlobSubtree, unchangedTree), "mktree")
+	badBlobCommit := run(pushEnv, "", "commit-tree", "-p", base, "-m", "bad blob", badBlobTree)
+
+	badTreeRoot := run(pushEnv, fmt.Sprintf("040000 tree %s\tchanged\n040000 tree %s\tunchanged\n",
+		missing, unchangedTree), "mktree", "--missing")
+	badTreeCommit := run(pushEnv, "", "commit-tree", "-p", base, "-m", "bad tree", badTreeRoot)
+
+	t.Setenv("GIT_DIR", dir)
+	t.Setenv(sockstat.Prefix+"spokes_receive_pack_narrow_connectivity_stopper", "bool:true")
+	r := &spokesReceivePack{repoPath: dir, quarantineFolder: quarantine}
+
+	traceFile := filepath.Join(t.TempDir(), "trace.json")
+	t.Setenv("GIT_TRACE2_EVENT", traceFile)
+	require.NoError(t, r.performCheckConnectivity(context.Background(), []command{
+		{refname: "refs/heads/main", oldOID: base, newOID: goodCommit},
+	}))
+	trace, err := os.ReadFile(traceFile)
+	require.NoError(t, err)
+	// baseTree + goodTree + changedOld + changedNew = 4; unchangedTree is skipped.
+	assert.Contains(t, string(trace), `"category":"connectivity","key":"trees_loaded","value":"4"`)
+
+	assert.Error(t, r.performCheckConnectivity(context.Background(), []command{
+		{refname: "refs/heads/main", oldOID: base, newOID: badBlobCommit},
+	}))
+	assert.Error(t, r.performCheckConnectivity(context.Background(), []command{
+		{refname: "refs/heads/main", oldOID: base, newOID: badTreeCommit},
+	}))
+}
