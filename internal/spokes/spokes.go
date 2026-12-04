@@ -1022,7 +1022,7 @@ func (r *spokesReceivePack) connectivityCheckArgs(ctx context.Context) []string 
 	// boundary trees. The incremental check diffs incoming commits against
 	// trusted parent trees to skip unchanged subtrees, falling back to full
 	// marking on large pushes.
-	if sockstat.GetBool("spokes_receive_pack_narrow_connectivity_stopper") {
+	if sockstat.GetBool("spokes_receive_pack_incremental_connectivity") {
 		args = append(args, "--connectivity-check=auto")
 	}
 	args = append(args, "--not")
