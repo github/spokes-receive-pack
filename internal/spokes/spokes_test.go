@@ -564,7 +564,8 @@ func TestConnectivityCheckArgs(t *testing.T) {
 	runGit(t, "", "--git-dir="+n.fork, "symbolic-ref", "HEAD", "refs/heads/unborn")
 	r := &spokesReceivePack{repoPath: n.fork, quarantineFolder: t.TempDir()}
 
-	t.Run("flag off", func(t *testing.T) {
+	t.Run("both flags off", func(t *testing.T) {
+		t.Setenv(sockstat.Prefix+"spokes_receive_pack_incremental_connectivity", "")
 		t.Setenv(sockstat.Prefix+"spokes_receive_pack_narrow_connectivity_stopper", "")
 		assert.Equal(t,
 			[]string{"rev-list", "--objects", "--no-object-names", "--stdin", "--not",
@@ -572,7 +573,27 @@ func TestConnectivityCheckArgs(t *testing.T) {
 			r.connectivityCheckArgs(context.Background()))
 	})
 
-	t.Run("flag on uses incremental connectivity check", func(t *testing.T) {
+	t.Run("incremental on with default stoppers", func(t *testing.T) {
+		t.Setenv(sockstat.Prefix+"spokes_receive_pack_incremental_connectivity", "bool:true")
+		t.Setenv(sockstat.Prefix+"spokes_receive_pack_narrow_connectivity_stopper", "")
+		assert.Equal(t,
+			[]string{"rev-list", "--objects", "--no-object-names", "--stdin",
+				"--connectivity-check=auto", "--not",
+				"--exclude-hidden=receive", "--all", "--alternate-refs"},
+			r.connectivityCheckArgs(context.Background()))
+	})
+
+	t.Run("narrow stoppers on with incremental off", func(t *testing.T) {
+		t.Setenv(sockstat.Prefix+"spokes_receive_pack_incremental_connectivity", "bool:false")
+		t.Setenv(sockstat.Prefix+"spokes_receive_pack_narrow_connectivity_stopper", "bool:true")
+		assert.Equal(t,
+			[]string{"rev-list", "--objects", "--no-object-names", "--stdin", "--not",
+				"--exclude=*/*", "--branches"},
+			r.connectivityCheckArgs(context.Background()))
+	})
+
+	t.Run("both flags on", func(t *testing.T) {
+		t.Setenv(sockstat.Prefix+"spokes_receive_pack_incremental_connectivity", "bool:true")
 		t.Setenv(sockstat.Prefix+"spokes_receive_pack_narrow_connectivity_stopper", "bool:true")
 		assert.Equal(t,
 			[]string{"rev-list", "--objects", "--no-object-names", "--stdin",
@@ -625,7 +646,8 @@ func TestPerformCheckConnectivityIncrementalTrees(t *testing.T) {
 	badTreeCommit := run(pushEnv, "", "commit-tree", "-p", base, "-m", "bad tree", badTreeRoot)
 
 	t.Setenv("GIT_DIR", dir)
-	t.Setenv(sockstat.Prefix+"spokes_receive_pack_narrow_connectivity_stopper", "bool:true")
+	t.Setenv(sockstat.Prefix+"spokes_receive_pack_incremental_connectivity", "bool:true")
+	t.Setenv(sockstat.Prefix+"spokes_receive_pack_narrow_connectivity_stopper", "")
 	r := &spokesReceivePack{repoPath: dir, quarantineFolder: quarantine}
 
 	traceFile := filepath.Join(t.TempDir(), "trace.json")
